@@ -6,6 +6,8 @@ import utils from '../../lib/utils.js';
 import mergeConfig from '../../lib/core/mergeConfig.js';
 import defaults from '../../lib/defaults/index.js';
 import AxiosHeaders from '../../lib/core/AxiosHeaders.js';
+import validator from '../../lib/helpers/validator.js';
+import httpAdapter from '../../lib/adapters/http.js';
 import axios from '../../index.js';
 
 describe('Prototype Pollution Protection', () => {
@@ -18,6 +20,16 @@ describe('Prototype Pollution Protection', () => {
     delete Object.prototype.response;
     delete Object.prototype.formSerializer;
     delete Object.prototype.env;
+    delete Object.prototype.transport;
+    delete Object.prototype.transformRequest;
+    delete Object.prototype.transformResponse;
+    delete Object.prototype.httpVersion;
+    delete Object.prototype.lookup;
+    delete Object.prototype.family;
+    delete Object.prototype.http2Options;
+    delete Object.prototype.data;
+    delete Object.prototype.responseEncoding;
+    delete Object.prototype.evilOption;
   });
 
   describe('utils.merge', () => {
@@ -217,6 +229,49 @@ describe('Prototype Pollution Protection', () => {
       assert.strictEqual(result.headers.common.Accept, 'application/json');
       assert.strictEqual(result.headers.common['Content-Type'], 'application/json');
     });
+
+    // GHSA-pf86-5x62-jrwf gadget 3: polluted transformRequest/Response must not
+    // replace the safe defaults through inherited reads during merge.
+    it('should not inherit polluted transformRequest from Object.prototype', () => {
+      const polluted = () => 'attacker';
+      Object.prototype.transformRequest = polluted;
+
+      const result = mergeConfig({ transformRequest: [(d) => d] }, { url: '/x' });
+
+      assert.notStrictEqual(result.transformRequest, polluted);
+      assert.ok(Array.isArray(result.transformRequest));
+    });
+
+    it('should not inherit polluted transformResponse from Object.prototype', () => {
+      const polluted = () => 'attacker';
+      Object.prototype.transformResponse = polluted;
+
+      const result = mergeConfig({ transformResponse: [(d) => d] }, { url: '/x' });
+
+      assert.notStrictEqual(result.transformResponse, polluted);
+      assert.ok(Array.isArray(result.transformResponse));
+    });
+
+    // CVE-2026-42033: a key present on only one side must not pick up the
+    // polluted value for the other side.
+    it('should not merge a polluted value into a key owned only by config1', () => {
+      Object.prototype.transport = { request() {} };
+
+      const result = mergeConfig({ transport: undefined }, { url: '/x' });
+
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(result, 'transport'), false);
+    });
+
+    it('should keep the default transformRequest when Object.prototype is polluted', () => {
+      const hijack = () => 'hijacked';
+      Object.prototype.transformRequest = [hijack];
+      Object.prototype.transformResponse = [hijack];
+
+      const result = mergeConfig(defaults, { url: '/x' });
+
+      assert.strictEqual(result.transformRequest[0], defaults.transformRequest[0]);
+      assert.strictEqual(result.transformResponse[0], defaults.transformResponse[0]);
+    });
   });
 
   // GHSA-pf86-5x62-jrwf gadget 1: parseReviver read via prototype chain.
@@ -375,6 +430,156 @@ describe('Prototype Pollution Protection', () => {
 
       assert.strictEqual(constructed, false);
       assert.ok(!(result instanceof EvilFormData));
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 2: http adapter must not read config.transport
+  // (or related keys) from Object.prototype.
+  describe('http adapter prototype reads', () => {
+    it('should not invoke Object.prototype.transport on a request', async () => {
+      let hijackCalled = false;
+      Object.prototype.transport = {
+        request(options, handleResponse) {
+          hijackCalled = true;
+          return http.request(options, handleResponse);
+        },
+      };
+
+      const server = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+
+      try {
+        const res = await axios.get(`http://127.0.0.1:${port}/`);
+        assert.strictEqual(res.data.ok, true);
+        assert.strictEqual(hijackCalled, false);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }, 10000);
+  });
+
+  // CVE-2026-42033: the http adapter reads its options only from own properties
+  // of the (merged) request config.
+  describe('http adapter ignores inherited config (CVE-2026-42033)', () => {
+    const withServer = async (handler, fn) => {
+      const server = http.createServer(handler);
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      try {
+        return await fn(`http://127.0.0.1:${server.address().port}/`);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    };
+
+    // Shape of a config after mergeConfig: own properties only, no defaults.
+    const adapterConfig = (url, extra) => ({
+      url,
+      method: 'get',
+      headers: new AxiosHeaders(),
+      proxy: false,
+      maxRedirects: 0,
+      ...extra,
+    });
+
+    const echoBody = (req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('body:' + Buffer.concat(chunks).toString());
+      });
+    };
+
+    const hello = (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('hello');
+    };
+
+    it('should not use Object.prototype.transport when called directly', async () => {
+      let hijacked = false;
+      Object.prototype.transport = {
+        request(options, cb) {
+          hijacked = true;
+          return http.request(options, cb);
+        },
+      };
+
+      const res = await withServer(hello, (url) => httpAdapter(adapterConfig(url)));
+
+      assert.strictEqual(hijacked, false);
+      assert.strictEqual(res.data, 'hello');
+    }, 10000);
+
+    it('should not send Object.prototype.data as the request body', async () => {
+      Object.prototype.data = 'smuggled';
+
+      const res = await withServer(echoBody, (url) => httpAdapter(adapterConfig(url)));
+
+      assert.strictEqual(res.data, 'body:');
+    }, 10000);
+
+    it('should not use Object.prototype.httpVersion', async () => {
+      Object.prototype.httpVersion = 'bogus';
+
+      const res = await withServer(hello, (url) => httpAdapter(adapterConfig(url)));
+
+      assert.strictEqual(res.data, 'hello');
+    }, 10000);
+
+    it('should not use Object.prototype.responseType', async () => {
+      Object.prototype.responseType = 'arraybuffer';
+
+      const res = await withServer(hello, (url) => httpAdapter(adapterConfig(url)));
+
+      assert.strictEqual(res.data, 'hello');
+    }, 10000);
+
+    it('should not use Object.prototype.responseEncoding', async () => {
+      Object.prototype.responseEncoding = 'base64';
+
+      const res = await withServer(hello, (url) => httpAdapter(adapterConfig(url)));
+
+      assert.strictEqual(res.data, 'hello');
+    }, 10000);
+
+    it('should not use Object.prototype.env.Blob for data: URIs', async () => {
+      let constructed = false;
+      function EvilBlob() {
+        constructed = true;
+      }
+      Object.prototype.env = { Blob: EvilBlob };
+
+      try {
+        await httpAdapter(
+          adapterConfig('data:text/plain;base64,aGVsbG8=', { responseType: 'blob' })
+        );
+      } catch (err) {
+        // A rejection is acceptable as long as the polluted class was not used.
+      }
+
+      assert.strictEqual(constructed, false);
+    });
+  });
+
+  // CVE-2026-42033: validator.assertOptions must only use own schema entries.
+  describe('validator.assertOptions ignores inherited schema entries (CVE-2026-42033)', () => {
+    it('should not run a validator inherited from Object.prototype', () => {
+      let called = false;
+      Object.prototype.evilOption = function polluted() {
+        called = true;
+        return true;
+      };
+
+      assert.throws(
+        () => validator.assertOptions({ evilOption: 1 }, {}, false),
+        (err) => err.code === 'ERR_BAD_OPTION'
+      );
+      assert.strictEqual(called, false);
     });
   });
 });
